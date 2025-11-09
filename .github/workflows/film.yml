@@ -1,0 +1,122 @@
+name: Autonomous Film Studio
+on:
+  push:
+    paths: ['project.json']
+
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2880  # 48 hours max
+    
+    steps:
+      - name: Checkout repo with persistence
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Comet CLI & FFMPEG
+        run: |
+          wget -q https://dl.comet.perplexity.ai/linux/comet-cli
+          chmod +x comet-cli
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install sqlite-utils huggingface-hub
+
+      - name: Load project state
+        id: state
+        run: |
+          if [[ -f .status ]]; then
+            SCENE=$(cat .status | jq -r '.current_scene // 0')
+            echo "scene=$SCENE" >> $GITHUB_OUTPUT
+          else
+            echo '{"current_scene":0,"completed":[],"logs":[]}' > .status
+            echo "scene=0" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Generate screenplay (if new)
+        if: steps.state.outputs.scene == 0
+        run: |
+          STORY=$(cat project.json | jq -r '.story')
+          GENRE=$(cat project.json | jq -r '.genre')
+          DURATION=$(cat project.json | jq -r '.duration')
+          
+          ./comet-cli --headless \
+            --goto "https://huggingface.co/chat" \
+            --wait 5 \
+            --type "Write a $DURATION-minute $GENRE screenplay: $STORY. Output as 5 scenes with image prompts." \
+            --extract-text ".prose" > raw_screenplay.txt
+          
+          python app/director.py --parse raw_screenplay.txt
+
+      - name: Process scenes
+        run: |
+          TOTAL_SCENES=$(ls scenes/*.json 2>/dev/null | wc -l)
+          START=${{ steps.state.outputs.scene }}
+          
+          for ((i=START; i<TOTAL_SCENES; i++)); do
+            echo "=== SCENE $i ==="
+            
+            # === IMAGE GENERATION ===
+            PROMPT=$(cat scenes/scene_$i.json | jq -r '.image_prompt')
+            ./comet-cli --headless \
+              --goto "https://leonardo.ai" \
+              --login-user "${{ secrets.LEO_EMAIL }}" \
+              --login-pass "${{ secrets.LEO_PASS }}" \
+              --wait 3 \
+              --type "textarea" "$PROMPT cinematic, 4K, movie lighting" \
+              --click "button:has-text('Generate')" \
+              --wait 60 \
+              --download "img[alt*='generated']" "scenes/scene_$i.png"
+            
+            # === ANIMATION ===
+            ./comet-cli --headless \
+              --goto "https://discord.com" \
+              --login-token "${{ secrets.DC_TOKEN }}" \
+              --wait 5 \
+              --dm "Pika" \
+              --type "div[contenteditable='true']" "/animate image:scenes/scene_$i.png motion:1.5 camera:zoom_in" \
+              --wait 180 \
+              --download-video "scenes/scene_$i.mp4"
+            
+            # === VOICE (if dialogue exists) ===
+            DIALOGUE=$(cat scenes/scene_$i.json | jq -r '.dialogue')
+            if [ "$DIALOGUE" != "null" ] && [ -n "$DIALOGUE" ]; then
+              ./comet-cli --headless \
+                --goto "https://elevenlabs.io" \
+                --login-user "${{ secrets.EL_EMAIL }}" \
+                --login-pass "${{ secrets.EL_PASS }}" \
+                --wait 3 \
+                --type "textarea" "$DIALOGUE" \
+                --click "button:has-text('Generate')" \
+                --wait 30 \
+                --download-audio "scenes/scene_$i.mp3"
+            fi
+            
+            # === UPDATE STATE ===
+            jq --argjson i "$i" '.current_scene=($i+1) | .completed += [$i] | .logs += ["Scene $i: $(date)"]' .status > .status.tmp
+            mv .status.tmp .status
+            
+            # === SAVE PROGRESS (survives runner death) ===
+            git config --global user.email "bot@cinema.pipe"
+            git config --global user.name "CinemaBot"
+            git add .status scenes/
+            git commit -m "🏁 Scene $i complete"
+            git push
+          done
+
+      - name: Assemble final film
+        run: |
+          python app/assembler.py scenes/ final.mp4
+          
+          # Update final status
+          jq '.logs += ["🎬 FILM COMPLETE: $(date)"]' .status > .status.tmp
+          mv .status.tmp .status
+          git add .status final.mp4
+          git commit -m "🎬 FINAL FILM READY"
+          git push
+
+      - name: Upload film artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-film-$(date +%Y%m%d)
+          path: final.mp4
+          retention-days: 90
